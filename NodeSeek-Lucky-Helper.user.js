@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NodeSeek 抽奖与中奖助手
 // @namespace    https://github.com/ruoqianfengshao/nodeseek-issue-template
-// @version      1.0.0
+// @version      1.1.0
 // @description  独立轻量的 NodeSeek 抽奖工具：发帖页抽奖配置与自动回写帖子 ID、右侧「抽奖 / 中奖」双分区跟踪与实时倒计时、历史回帖自动同步、列表页分类标签左侧「已参与 / 已中奖」徽章、一键公布中奖名单。
 // @author       vico (NodeSeek Issue Templates) / Standalone enhanced build
 // @match        *://www.nodeseek.com/*
@@ -270,10 +270,14 @@
     };
   }
 
-  function luckyLink(config, postId) {
-    const query = [['post', postId], ['time', config.time], ['count', config.count], ['start', config.start], ['duplicate', config.dedupe ? 'false' : 'true'], ['mode', 'view']]
+  function luckyLink(config, postId, origin = 'https://www.nodeseek.com') {
+    const timeMs = luckyNormalizeTimestamp(config.time) || Number(config.time) || 0;
+    const startFloor = Math.max(1, Number(config.start ?? 1) || 1);
+    const countNum = Math.max(1, Number(config.count) || 1);
+    const base = String(origin || 'https://www.nodeseek.com').replace(/\/+$/, '');
+    const query = [['post', postId], ['time', timeMs], ['count', countNum], ['start', startFloor], ['duplicate', config.dedupe ? 'false' : 'true'], ['mode', 'view']]
       .map(([key, value]) => `${key}=${value}`).join('&');
-    return `https://www.nodeseek.com/lucky?${query}`;
+    return `${base}/lucky?${query}`;
   }
 
   function luckyReplyText(config) {
@@ -1085,8 +1089,8 @@
     return Array.isArray(item?.winners) ? item.winners.filter((winner) => winner && winner.id) : null;
   }
 
-  function luckyNotifyLuckyUrl(item) {
-    return luckyLink({ time: item.time, count: item.count, start: item.start, dedupe: item.dedupe }, item.postId);
+  function luckyNotifyLuckyUrl(item, origin = 'https://www.nodeseek.com') {
+    return luckyLink({ time: item.time, count: item.count, start: item.start, dedupe: item.dedupe }, item.postId, origin);
   }
 
   // 从一段 markdown 里解析开奖链接
@@ -1107,14 +1111,16 @@
     try { url = new URL(match[0], location.origin); } catch (_) { return null; }
     if (!url.searchParams.get('post')) return null;
     const num = (key, fallback) => {
-      const value = Number(url.searchParams.get(key));
+      const raw = url.searchParams.get(key);
+      if (raw === null || raw === '') return fallback;
+      const value = Number(raw);
       return Number.isFinite(value) ? value : fallback;
     };
     return {
       postId: String(num('post', 0)),
       time: luckyNormalizeTimestamp(url.searchParams.get('time')),
-      count: num('count', 1),
-      start: num('start', 1),
+      count: Math.max(1, Math.floor(num('count', 1))),
+      start: Math.max(1, Math.floor(num('start', 1))),
       dedupe: url.searchParams.get('duplicate') !== 'true',
     };
   }
@@ -1499,11 +1505,12 @@
           <span class="nsx-lucky-notify-tag" data-tone="${tone}">${escapeHtml(tag)}</span>
         </div>
         <div class="nsx-lucky-notify-meta">${metaParts.join(' · ')}</div>
-        ${hasLuckyTime ? `<div class="nsx-lucky-notify-meta"><a href="${escapeHtml(luckyNotifyLuckyUrl(item))}" target="_blank" rel="noopener noreferrer">开奖链接</a></div>` : ''}
+        ${hasLuckyTime ? `<div class="nsx-lucky-notify-meta"><a href="${escapeHtml(luckyNotifyLuckyUrl(item, location.origin))}" target="_blank" rel="noopener noreferrer">开奖链接</a></div>` : ''}
         ${list}
       </div>
       <div class="nsx-lucky-notify-item-actions">
         ${kind === 'own' && revealed && winners && winners.length && !announced ? `<button type="button" class="nsx-lucky-primary" data-nsx-lucky-announce-post="${escapeHtml(item.postId)}">${escapeHtml(LUCKY_ANNOUNCE_BUTTON)}</button>` : ''}
+        ${kind === 'won' && revealed && !won && !item.checked ? `<button type="button" class="nsx-lucky-notify-recheck" data-nsx-lucky-recheck-post="${escapeHtml(item.postId)}" title="重新查询该条开奖结果">重查</button>` : ''}
         ${revealed ? `<button type="button" class="nsx-lucky-notify-delete" data-nsx-lucky-delete-post="${escapeHtml(item.postId)}" title="从列表中删除">删除</button>` : ''}
       </div>
     </article>`;
@@ -1782,7 +1789,7 @@
   }
 
   // 借 NS 自己的开奖页面取名单：同源 iframe，读完即删，不复刻抽奖算法
-  function luckyNotifyReadWinners(item, timeout = 10000) {
+  function luckyNotifyReadWinners(item, timeout = 14000) {
     return new Promise((resolve) => {
       const frame = document.createElement('iframe');
       // 必须真正移出布局并禁止聚焦，不能只用 visibility:hidden：iframe 加载时
@@ -1792,6 +1799,7 @@
       frame.setAttribute('inert', '');
       frame.setAttribute('aria-hidden', 'true');
       let done = false;
+      let sawHeadingAt = 0;
       const finish = (value) => {
         if (done) return;
         done = true;
@@ -1806,15 +1814,21 @@
         if (!doc || !doc.body) return null;
         const rows = doc.querySelectorAll('.rank-row');
         if (rows.length) {
-          return Array.from(rows).map((row) => {
-            const link = row.querySelector('.member-name a[href^="/space/"]');
+          const list = Array.from(rows).map((row) => {
+            const link = row.querySelector('.member-name a[href^="/space/"]') || row.querySelector('a[href^="/space/"]');
             const id = String(link?.getAttribute('href') || '').match(/^\/space\/(\d+)/)?.[1] || '';
-            const floor = String(row.querySelector('.coins')?.textContent || '').match(/(\d+)/)?.[1] || '';
+            const floor = String(row.querySelector('.coins')?.textContent || row.textContent || '').match(/#?(\d+)/)?.[1] || '';
             return { id, name: (link?.textContent || '').trim(), floor };
           }).filter((winner) => winner.id);
+          if (list.length) return list;
         }
-        // 使用 textContent 替代 innerText，避免在隐藏 iframe 上反复触发全量布局计算
-        return (doc.body.textContent || '').includes('中奖名单') ? [] : null;
+        // 使用 textContent 替代 innerText，避免在隐藏 iframe 上反复触发全量布局计算；
+        // 至少等待文档加载完成且标题出现满 2.2s 仍无 .rank-row 才判定无人中奖，防止异步渲染误判。
+        if ((doc.body.textContent || '').includes('中奖名单')) {
+          if (!sawHeadingAt) sawHeadingAt = Date.now();
+          if (doc.readyState === 'complete' && Date.now() - sawHeadingAt >= 2200) return [];
+        }
+        return null;
       };
       const probeNow = () => {
         const winners = read();
@@ -1823,7 +1837,7 @@
       frame.addEventListener('load', probeNow);
       const timer = setInterval(probeNow, 350);
       const kill = setTimeout(() => finish(null), timeout);
-      frame.src = luckyNotifyLuckyUrl(item);
+      frame.src = luckyNotifyLuckyUrl(item, location.origin);
       (document.body || document.documentElement).append(frame);
     });
   }
@@ -1882,11 +1896,76 @@
 
   const luckyCheckFailAt = new Map();
   const LUCKY_CHECK_FAIL_COOLDOWN_MS = 5 * 60 * 1000;
+  let luckyNotifyPendingForceCheck = false;
+
+  async function luckyNotifyRecheckSingle(postId) {
+    const id = String(postId || '').trim();
+    if (!/^\d+$/.test(id) || !luckyNotifyTopFrame()) return;
+    const live = luckyNotifyRecords()[id];
+    const joined = readJoined()[id];
+    const src = live || joined;
+    if (!src) return;
+    const item = {
+      postId: id,
+      time: luckyNormalizeTimestamp(live?.time || joined?.time || 0),
+      count: Number(live?.count ?? joined?.count) || 1,
+      start: Math.max(1, Number.isFinite(Number(live?.start ?? joined?.start)) ? Number(live?.start ?? joined?.start) : 1),
+      dedupe: live?.dedupe !== undefined ? live.dedupe !== false : joined?.dedupe !== false,
+      title: String(live?.title || joined?.title || '').trim(),
+      __joinedOnly: !live,
+    };
+    luckyCheckFailAt.delete(id);
+    if (item.__joinedOnly) {
+      const winners = await luckyNotifyReadWinners(item);
+      if (!winners) {
+        luckyCheckFailAt.set(id, Date.now());
+        showLuckyNotice('暂未获取到开奖结果，可稍后重试或点「开奖链接」查看', { tone: 'error' });
+        return;
+      }
+      const ownId = String(currentNodeSeekUserId() || '');
+      const wonNow = Boolean(ownId) && winners.some((w) => String(w.id) === ownId);
+      markJoinedChecked(id, wonNow, winners);
+      if (wonNow) {
+        const records = { ...luckyNotifyRecords() };
+        if (!records[id]) {
+          records[id] = {
+            postId: id,
+            time: item.time,
+            count: item.count,
+            start: item.start,
+            dedupe: item.dedupe,
+            title: item.title || '',
+            winners,
+            checkedAt: Date.now(),
+            wonAt: Date.now(),
+            wonSeen: 0,
+            announced: 0,
+            participated: true,
+          };
+          luckyNotifyWriteRecords(records);
+        }
+      }
+    } else {
+      const ok = await luckyNotifyCheckItem(item);
+      if (!ok) {
+        luckyCheckFailAt.set(id, Date.now());
+        showLuckyNotice('暂未获取到开奖结果，可稍后重试或点「开奖链接」查看', { tone: 'error' });
+        return;
+      }
+    }
+    renderLuckyNotifyEntries();
+    renderLuckyListBadges();
+    refreshOpenLuckyNotifyModals();
+    showLuckyNotice('已更新开奖结果');
+  }
 
   async function runLuckyNotifyChecks(force = false) {
-    if (luckyNotifyChecking) return;
     // 里层 iframe（lucky 页）不参与检查，否则会无限套娃
     if (!luckyNotifyTopFrame()) return;
+    if (luckyNotifyChecking) {
+      if (force) luckyNotifyPendingForceCheck = true;
+      return;
+    }
     const now = Date.now();
     const isCooledDown = (id) => !force && now - (luckyCheckFailAt.get(String(id)) || 0) < LUCKY_CHECK_FAIL_COOLDOWN_MS;
     const dueLive = luckyNotifyList().filter((item) => {
@@ -1904,12 +1983,12 @@
         const t = luckyNormalizeTimestamp(entry.time || 0);
         return Boolean(t && t + LUCKY_NOTIFY_REVEAL_SLACK <= now);
       })
-      .slice(0, force ? 5 : 3)
+      .slice(0, force ? 12 : 4)
       .map(([id, entry]) => ({
         postId: id,
         time: luckyNormalizeTimestamp(entry.time || 0),
         count: Number(entry.count) || 1,
-        start: Number.isFinite(Number(entry.start)) ? Number(entry.start) : 1,
+        start: Math.max(1, Number.isFinite(Number(entry.start)) ? Number(entry.start) : 1),
         dedupe: entry.dedupe !== false,
         title: entry.title || '',
         __joinedOnly: true,
@@ -1917,9 +1996,10 @@
     const due = [...dueLive, ...dueJoined];
     if (!due.length) return;
     luckyNotifyChecking = true;
+    let failCount = 0;
     try {
       const ownId = String(currentNodeSeekUserId() || '');
-      for (const item of due) {
+      const checkOne = async (item) => {
         if (item.__joinedOnly) {
           const winners = await luckyNotifyReadWinners(item);
           if (winners) {
@@ -1949,19 +2029,34 @@
             }
           } else {
             luckyCheckFailAt.set(String(item.postId), Date.now());
+            failCount += 1;
           }
         } else {
           const ok = await luckyNotifyCheckItem(item);
           if (ok) luckyCheckFailAt.delete(String(item.postId));
-          else luckyCheckFailAt.set(String(item.postId), Date.now());
+          else {
+            luckyCheckFailAt.set(String(item.postId), Date.now());
+            failCount += 1;
+          }
         }
         renderLuckyNotifyEntries();
         refreshOpenLuckyNotifyModals();
+      };
+      // 以并发 2 批量查询，兼顾速度与站点负载
+      for (let i = 0; i < due.length; i += 2) {
+        await Promise.all(due.slice(i, i + 2).map(checkOne));
+      }
+      if (force && failCount > 0) {
+        showLuckyNotice(`有 ${failCount} 条开奖结果暂未加载到，可稍后点刷新或直接点「开奖链接」查看`, { tone: 'error' });
       }
     } finally {
       luckyNotifyChecking = false;
       renderLuckyNotifyEntries();
       refreshOpenLuckyNotifyModals();
+      if (luckyNotifyPendingForceCheck) {
+        luckyNotifyPendingForceCheck = false;
+        void runLuckyNotifyChecks(true);
+      }
     }
   }
 
@@ -1984,6 +2079,22 @@
       }
       if (event.target.matches('[data-nsx-lucky-notify-confirm]')) {
         closeLuckyNotifyConfirm();
+        return;
+      }
+      const recheckButton = event.target.closest('[data-nsx-lucky-recheck-post]');
+      if (recheckButton) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (recheckButton.disabled) return;
+        const postId = recheckButton.getAttribute('data-nsx-lucky-recheck-post');
+        recheckButton.disabled = true;
+        recheckButton.textContent = '查询中';
+        void luckyNotifyRecheckSingle(postId).finally(() => {
+          if (recheckButton.isConnected) {
+            recheckButton.disabled = false;
+            recheckButton.textContent = '重查';
+          }
+        });
         return;
       }
       const deleteButton = event.target.closest('[data-nsx-lucky-delete-post]');
